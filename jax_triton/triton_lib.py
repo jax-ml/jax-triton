@@ -25,6 +25,7 @@ import json
 import math
 import os
 import pprint
+import re
 import shutil
 import tempfile
 import types
@@ -51,6 +52,7 @@ import jax.numpy as jnp
 import numpy as np
 import triton
 import triton._C.libtriton as _triton
+from triton.backends.compiler import Language
 import triton.compiler.compiler as tc
 import triton.experimental.gluon._runtime as gl_runtime
 import triton.experimental.gluon.language as gl
@@ -127,8 +129,22 @@ strict_zip = functools.partial(zip, strict=True)
 
 # b/447434580: Exceeding this limit will cause Triton to emit a single trap
 # instruction, which will cause the GPU to hang indefinitely. See
-# triton/third_party/nvidia/lib/NVGPUToLLVM/NVGPUToLLVMPass.cpp;l=718
+# triton/third_party/nvidia/lib/NVGPUToLLVM/NVGPUToLLVMPass.cpp.
 _TMEM_MAX_SIZE = 512
+_TMEM_MAX_SIZE_SM107 = 576
+
+
+def _triton_version_tuple() -> tuple[int, int]:
+  match = re.match(r"(\d+)\.(\d+)", getattr(triton, "__version__", "0.0"))
+  return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+def _max_tmem_size(compute_capability: int) -> int:
+  # Matches CompiledKernel._load_handles in triton/compiler/compiler.py.
+  if compute_capability == 107 and _triton_version_tuple() >= (3, 9):
+    return _TMEM_MAX_SIZE_SM107
+  return _TMEM_MAX_SIZE
+
 
 _JAX_TO_TRITON_TYPE_MAP = {
     jnp.dtype("bfloat16"): "bf16",
@@ -494,6 +510,7 @@ class CompilationResult:
   global_scratch_size: int | None = None
   global_scratch_align: int | None = None
   tensordesc_meta: Sequence[TensorDescMeta] = ()
+  num_warps: int | None = None
 
   def __post_init__(self):
     if self.tensordesc_meta is not None:
@@ -510,12 +527,18 @@ def compile_ttir_inplace(
     backend: cb.CUDABackend | hb.HIPBackend,
     options: cb.CUDAOptions | hb.HIPOptions,
     gpu_target: tc.GPUTarget,
+    language: Language = Language.TRITON,
 ) -> CompilationResult:
+  """Compiles a Triton or Gluon IR module in place for the given backend."""
   if isinstance(backend, cb.CUDABackend):
-    return compile_ttir_to_ptx_inplace(ttir, backend, options, gpu_target.arch)
+    return compile_ttir_to_ptx_inplace(
+        ttir, backend, options, gpu_target.arch, language=language
+    )
   else:
     assert isinstance(backend, hb.HIPBackend)
-    return compile_ttir_to_hsaco_inplace(ttir, backend, options)
+    return compile_ttir_to_hsaco_inplace(
+        ttir, backend, options, language=language
+    )
 
 
 def compile_ttir_to_ptx_inplace(
@@ -523,48 +546,47 @@ def compile_ttir_to_ptx_inplace(
     cuda_backend: cb.CUDABackend,
     cuda_options: cb.CUDAOptions,
     compute_capability,
+    language: Language = Language.TRITON,
 ) -> CompilationResult:
   if cuda_options.debug:
     print(ttir)
+  if cuda_options.arch is None:
+    cuda_options = dataclasses.replace(
+        cuda_options, arch=f"sm{compute_capability}"
+    )
+  stages: dict[str, Any] = {}
+  cuda_backend.add_stages(stages, cuda_options, language)
+  if "ttgir" not in stages:
+    raise ValueError(f"Unsupported Triton language: {language!r}.")
+  metadata: dict[str, Any] = dict(vars(cuda_options))
   try:
-    metadata = {}
-    opt_ttir = cuda_backend.make_ttir(
-        ttir, metadata, cuda_options, compute_capability
-    )
-    ttgir = cuda_backend.make_ttgir(
-        opt_ttir,
-        metadata,
-        cuda_options,
-        compute_capability,
-    )
+    ttgir = ttir
+    for key in stages:
+      ttgir = stages[key](ttgir, metadata)
+      if key == "ttgir":
+        break
   except RuntimeError as e:
     ttir.dump()
     raise ValueError("TTIR->TTGIR pass failed!") from e
   if cuda_options.debug:
     print(ttgir)
   try:
-    llir = cuda_backend.make_llir(
-        ttgir,
-        metadata,
-        cuda_options,
-        compute_capability,
-    )
+    llir = stages["llir"](ttgir, metadata)
   except RuntimeError as e:
     ttgir.dump()
     raise ValueError("TTGIR->LLIR pass failed!") from e
-  if metadata["tmem_size"] > _TMEM_MAX_SIZE:
-    raise ValueError(
-        f"TMEM size {metadata['tmem_size']} exceeds limit {_TMEM_MAX_SIZE}."
-    )
+  arch_match = re.fullmatch(r"sm(\d+)", cuda_options.arch or "")
+  lowering_cc = int(arch_match.group(1)) if arch_match else compute_capability
+  max_tmem_size = min(
+      _max_tmem_size(compute_capability), _max_tmem_size(lowering_cc)
+  )
+  tmem_size = metadata.get("tmem_size")
+  if tmem_size is not None and tmem_size > max_tmem_size:
+    raise ValueError(f"TMEM size {tmem_size} exceeds limit {max_tmem_size}.")
   shared_mem_bytes = metadata["shared"]
   if cuda_options.debug:
     print(llir)
-  ptx = cuda_backend.make_ptx(
-      llir,
-      metadata,
-      cuda_options,
-      compute_capability,
-  )
+  ptx = stages["ptx"](llir, metadata)
   if cuda_options.debug:
     print(ptx)
   name = metadata["name"]
@@ -583,6 +605,7 @@ def compile_ttir_to_ptx_inplace(
       global_scratch_size=global_scratch_size,
       global_scratch_align=global_scratch_align,
       tensordesc_meta=metadata["tensordesc_meta"],
+      num_warps=metadata.get("num_warps"),
   )
 
 
@@ -590,20 +613,28 @@ def compile_ttir_to_hsaco_inplace(
     ttir,
     hip_backend: hb.HIPBackend,
     hip_options: hb.HIPOptions,
+    language: Language = Language.TRITON,
 ) -> CompilationResult:
   if hip_options.debug:
     print(ttir)
+  stages: dict[str, Any] = {}
+  hip_backend.add_stages(stages, hip_options, language)
+  if "ttgir" not in stages:
+    raise ValueError(f"Unsupported Triton language: {language!r}.")
+  metadata: dict[str, Any] = dict(vars(hip_options))
   try:
-    metadata: dict[str, Any] = {"num_ctas": hip_options.num_ctas}
-    opt_ttir = hip_backend.make_ttir(ttir, metadata, hip_options)
-    ttgir = hip_backend.make_ttgir(opt_ttir, metadata, hip_options)
+    ttgir = ttir
+    for key in stages:
+      ttgir = stages[key](ttgir, metadata)
+      if key == "ttgir":
+        break
   except RuntimeError as e:
     ttir.dump()
     raise ValueError("TTIR->TTGIR pass failed!") from e
   if hip_options.debug:
     print(ttgir)
   try:
-    llir = hip_backend.make_llir(ttgir, metadata, hip_options)
+    llir = stages["llir"](ttgir, metadata)
   except RuntimeError as e:
     ttgir.dump()
     raise ValueError("TTGIR->LLIR pass failed!") from e
@@ -611,8 +642,8 @@ def compile_ttir_to_hsaco_inplace(
   if hip_options.debug:
     print(llir)
 
-  amdgcn = hip_backend.make_amdgcn(llir, metadata, hip_options)
-  hsaco = hip_backend.make_hsaco(amdgcn, metadata, hip_options)
+  amdgcn = stages["amdgcn"](llir, metadata)
+  hsaco = stages["hsaco"](amdgcn, metadata)
 
   name = metadata["name"]
   # Instead of passing hsaco which are "bytes", we first write
@@ -630,6 +661,7 @@ def compile_ttir_to_hsaco_inplace(
       llir=str(llir),
       global_scratch_size=metadata.get("global_scratch_size"),
       global_scratch_align=metadata.get("global_scratch_align"),
+      num_warps=metadata.get("num_warps"),
   )
 
 
@@ -948,11 +980,21 @@ class TritonFunction:
     )
     ttir = str(module)
 
-    compilation_result = compile_ttir_inplace(
-        module, backend, options, gpu_target
-    )
+    # Omit the default fifth argument to keep four argument test mocks working.
+    if ast_source.language == Language.TRITON:
+      compilation_result = compile_ttir_inplace(
+          module, backend, options, gpu_target
+      )
+    else:
+      compilation_result = compile_ttir_inplace(
+          module, backend, options, gpu_target, ast_source.language
+      )
 
-    num_warps = backend_options["num_warps"]
+    num_warps = (
+        compilation_result.num_warps
+        if compilation_result.num_warps is not None
+        else backend_options["num_warps"]
+    )
     num_ctas = backend_options["num_ctas"]
     kernel_args = [
         compilation_result.name,

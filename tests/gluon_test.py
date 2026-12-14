@@ -14,6 +14,8 @@
 
 """Gluon-specific tests."""
 
+import types
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -23,6 +25,7 @@ from jax._src import test_util as jtu
 from jax._src.lib import version as jaxlib_version
 import jax.numpy as jnp
 import jax_triton as jt
+from jax_triton import triton_lib
 import numpy as np
 import triton
 from triton.experimental import gluon
@@ -135,6 +138,35 @@ host_desc_tma_copy_hopper = _make_host_desc_tma_copy_kernel(gl_hopper)
 host_desc_tma_copy_blackwell = _make_host_desc_tma_copy_kernel(gl_blackwell)
 
 
+@gluon.jit
+def auto_coalesced_copy_kernel(
+    in_ptr, out_ptr, n: gl.constexpr, block_size: gl.constexpr
+):
+  offs = gl.arange(0, block_size, gl.AutoLayout())
+  mask = offs < n
+  val = gl.load(
+      gl.set_auto_layout(in_ptr + offs, gl.CoalescedLayout()), mask=mask
+  )
+  gl.store(
+      gl.set_auto_layout(out_ptr + offs, gl.CoalescedLayout()),
+      val,
+      mask=gl.set_auto_layout(mask, gl.CoalescedLayout()),
+  )
+
+
+@gluon.jit
+def _ws_store(ptr, val):
+  gl.store(ptr, val)
+
+
+@gluon.jit
+def warp_specialize_kernel(out_ptr):
+  gl.warp_specialize(
+      [(_ws_store, (out_ptr, 11)), (_ws_store, (out_ptr + 1, 22))],
+      worker_num_warps=[1],
+  )
+
+
 class GluonTest(parameterized.TestCase):
 
   @parameterized.product(dtype=_JAX_DTYPES)
@@ -230,6 +262,50 @@ class GluonTest(parameterized.TestCase):
         in_desc, kernel=kernel, out_type=jax.typeof(x), grid=1, M=M, N=N
     )
     np.testing.assert_array_equal(output, x)
+
+  def test_auto_and_coalesced_layout(self):
+    x = random.uniform(random.key(0), (100,), dtype=jnp.float32)
+    out = jt.triton_call(
+        x,
+        kernel=auto_coalesced_copy_kernel,
+        out_type=jax.typeof(x),
+        grid=1,
+        n=100,
+        block_size=128,
+    )
+    np.testing.assert_array_equal(out, x)
+
+  def test_warp_specialize(self):
+    if not jtu.is_cuda_compute_capability_at_least("9.0"):
+      self.skipTest("Warp specialization requires Hopper or newer")
+    out_ref = jax.new_ref(jnp.zeros((2,), dtype=jnp.int32))
+    jt.triton_call(
+        out_ref, kernel=warp_specialize_kernel, out_type=(), grid=1, num_warps=4
+    )
+    np.testing.assert_array_equal(out_ref[...], [11, 22])
+
+  @parameterized.parameters(
+      (100, "sm100", 512, False),
+      (100, "sm100", 513, True),
+      (107, "sm100", 513, True),
+      (107, "sm107", 576, False),
+      (107, "sm107", 577, True),
+  )
+  def test_tmem_size_limit(self, cc, arch, tmem_size, should_raise):
+    def add_stages(stages, options, language):
+      del options, language
+      stages["ttgir"] = lambda s, m: m.update(tensordesc_meta=()) or s
+      stages["llir"] = lambda s, m: m.update(tmem_size=tmem_size, shared=0) or s
+      stages["ptx"] = lambda s, m: m.update(name="k") or "ptx"
+
+    backend = types.SimpleNamespace(add_stages=add_stages)
+    options = types.SimpleNamespace(debug=False, arch=arch)
+    if should_raise:
+      with self.assertRaisesRegex(ValueError, f"TMEM size {tmem_size}"):
+        triton_lib.compile_ttir_to_ptx_inplace("ir", backend, options, cc)
+    else:
+      res = triton_lib.compile_ttir_to_ptx_inplace("ir", backend, options, cc)
+      self.assertEqual(res.name, "k")
 
 
 if __name__ == "__main__":
