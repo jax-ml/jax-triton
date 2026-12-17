@@ -1290,6 +1290,30 @@ class TritonKernelCallTest(parameterized.TestCase):
       self.assertNotIn("%vals.1", compiled[-1])
       self.assertNotIn("%vals.2: i32 {", compiled[-1])
 
+  def test_reports_ttgir_before_lowering(self):
+    @triton.jit
+    def copy_kernel(x_ptr, out_ptr):
+      tl.store(out_ptr, tl.load(x_ptr))
+
+    compiled = []
+    compile_ir = jttl.compile_ttir_inplace
+
+    def record(*args):
+      compiled.append(compile_ir(*args))
+      return compiled[-1]
+
+    x = jnp.array([42.0], dtype=jnp.float32)
+    with mock.patch.object(jttl, "compile_ttir_inplace", side_effect=record):
+      out = jt.triton_call(
+          x, kernel=copy_kernel, out_type=jax.typeof(x), grid=1
+      )
+    np.testing.assert_array_equal(out, x)
+
+    [result] = compiled
+    self.assertIn("tt.func", result.ttgir)
+    self.assertIn("ttg.num-warps", result.ttgir)
+    self.assertNotIn("llvm.func", result.ttgir)
+
 
 if __name__ == "__main__":
   os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.5"

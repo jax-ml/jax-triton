@@ -506,68 +506,59 @@ class CompilationResult:
 
 
 def compile_ttir_inplace(
-    ttir,
+    module,
     backend: cb.CUDABackend | hb.HIPBackend,
     options: cb.CUDAOptions | hb.HIPOptions,
     gpu_target: tc.GPUTarget,
+    source: tc.ASTSource | None = None,
 ) -> CompilationResult:
-  if isinstance(backend, cb.CUDABackend):
-    return compile_ttir_to_ptx_inplace(ttir, backend, options, gpu_target.arch)
-  else:
+  """Compiles ``module``, the IR of ``source``, through the backend's stages.
+
+  As in ``triton.compile``, the backend chooses the stages by the language of
+  ``source``, a Triton kernel if not given, and compilation starts at the stage
+  of its IR, so a Gluon kernel keeps the layouts and schedule written in its
+  source. Compilation stops at the binary that jaxlib loads: PTX on CUDA and
+  HSACO on ROCm.
+  """
+  is_cuda = isinstance(backend, cb.CUDABackend)
+  if not is_cuda:
     assert isinstance(backend, hb.HIPBackend)
-    return compile_ttir_to_hsaco_inplace(ttir, backend, options)
-
-
-def compile_ttir_to_ptx_inplace(
-    ttir,
-    cuda_backend: cb.CUDABackend,
-    cuda_options: cb.CUDAOptions,
-    compute_capability,
-) -> CompilationResult:
-  if cuda_options.debug:
-    print(ttir)
-  try:
-    metadata = {}
-    opt_ttir = cuda_backend.make_ttir(
-        ttir, metadata, cuda_options, compute_capability
-    )
-    ttgir = cuda_backend.make_ttgir(
-        opt_ttir,
-        metadata,
-        cuda_options,
-        compute_capability,
-    )
-  except RuntimeError as e:
-    ttir.dump()
-    raise ValueError("TTIR->TTGIR pass failed!") from e
-  if cuda_options.debug:
-    print(ttgir)
-  try:
-    llir = cuda_backend.make_llir(
-        ttgir,
-        metadata,
-        cuda_options,
-        compute_capability,
-    )
-  except RuntimeError as e:
-    ttgir.dump()
-    raise ValueError("TTGIR->LLIR pass failed!") from e
-  if metadata["tmem_size"] > _TMEM_MAX_SIZE:
+  stages: dict[str, Callable[[Any, dict[str, Any]], Any]] = {}
+  backend.add_stages(
+      stages, options, source.language if source else tc.Language.TRITON
+  )
+  names = list(stages)
+  first = source.ext if source else "ttir"
+  last = "ptx" if is_cuda else "hsaco"
+  metadata: dict[str, Any] = {"target": gpu_target, **options.__dict__}
+  texts = {}
+  if options.debug:
+    print(module)
+  for name in names[names.index(first) : names.index(last) + 1]:
+    try:
+      module = stages[name](module, metadata)
+    except RuntimeError as e:
+      if hasattr(module, "dump"):
+        module.dump()
+      raise ValueError(f"Triton's {name} stage failed!") from e
+    if name in ("ttgir", "llir"):
+      # Snapshot TTGIR before the llir stage lowers the module in place.
+      texts[name] = str(module)
+    if options.debug and name in ("ttgir", "llir", "ptx"):
+      print(module)
+  if is_cuda and metadata["tmem_size"] > _TMEM_MAX_SIZE:
     raise ValueError(
         f"TMEM size {metadata['tmem_size']} exceeds limit {_TMEM_MAX_SIZE}."
     )
-  shared_mem_bytes = metadata["shared"]
-  if cuda_options.debug:
-    print(llir)
-  ptx = cuda_backend.make_ptx(
-      llir,
-      metadata,
-      cuda_options,
-      compute_capability,
-  )
-  if cuda_options.debug:
-    print(ptx)
-  name = metadata["name"]
+  binary = module
+  if not is_cuda:
+    # Instead of passing hsaco which are "bytes", we first write
+    # to a file and then pass the "string" path. This is needed because
+    # nanobind doesn't automatically convert between bytes and string.
+    # https://github.com/wjakob/nanobind/discussions/137
+    fd, binary = tempfile.mkstemp(dir=_HSACO_TMPDIR.name)
+    with os.fdopen(fd, "wb") as f:
+      f.write(module)
   global_scratch_size = metadata.get("global_scratch_size")
   if global_scratch_size == 0:
     global_scratch_size = None
@@ -575,61 +566,14 @@ def compile_ttir_to_ptx_inplace(
   if global_scratch_align == 1:
     global_scratch_align = None
   return CompilationResult(
-      binary=ptx,
-      name=name,
-      shared_mem_bytes=shared_mem_bytes,
-      ttgir=str(ttgir),
-      llir=str(llir),
+      binary=binary,
+      name=metadata["name"],
+      shared_mem_bytes=metadata["shared"],
+      ttgir=texts["ttgir"],
+      llir=texts["llir"],
       global_scratch_size=global_scratch_size,
       global_scratch_align=global_scratch_align,
-      tensordesc_meta=metadata["tensordesc_meta"],
-  )
-
-
-def compile_ttir_to_hsaco_inplace(
-    ttir,
-    hip_backend: hb.HIPBackend,
-    hip_options: hb.HIPOptions,
-) -> CompilationResult:
-  if hip_options.debug:
-    print(ttir)
-  try:
-    metadata: dict[str, Any] = {"num_ctas": hip_options.num_ctas}
-    opt_ttir = hip_backend.make_ttir(ttir, metadata, hip_options)
-    ttgir = hip_backend.make_ttgir(opt_ttir, metadata, hip_options)
-  except RuntimeError as e:
-    ttir.dump()
-    raise ValueError("TTIR->TTGIR pass failed!") from e
-  if hip_options.debug:
-    print(ttgir)
-  try:
-    llir = hip_backend.make_llir(ttgir, metadata, hip_options)
-  except RuntimeError as e:
-    ttgir.dump()
-    raise ValueError("TTGIR->LLIR pass failed!") from e
-  shared_mem_bytes = metadata["shared"]
-  if hip_options.debug:
-    print(llir)
-
-  amdgcn = hip_backend.make_amdgcn(llir, metadata, hip_options)
-  hsaco = hip_backend.make_hsaco(amdgcn, metadata, hip_options)
-
-  name = metadata["name"]
-  # Instead of passing hsaco which are "bytes", we first write
-  # to a file and then pass the "string" path. This is needed because
-  # nanobind doesn't automatically convert between bytes and string.
-  # https://github.com/wjakob/nanobind/discussions/137
-  fd, hsaco_path = tempfile.mkstemp(dir=_HSACO_TMPDIR.name)
-  with os.fdopen(fd, "wb") as f:
-    f.write(hsaco)
-  return CompilationResult(
-      binary=hsaco_path,
-      name=name,
-      shared_mem_bytes=shared_mem_bytes,
-      ttgir=str(ttgir),
-      llir=str(llir),
-      global_scratch_size=metadata.get("global_scratch_size"),
-      global_scratch_align=metadata.get("global_scratch_align"),
+      tensordesc_meta=metadata.get("tensordesc_meta", ()),
   )
 
 
@@ -949,7 +893,7 @@ class TritonFunction:
     ttir = str(module)
 
     compilation_result = compile_ttir_inplace(
-        module, backend, options, gpu_target
+        module, backend, options, gpu_target, ast_source
     )
 
     num_warps = backend_options["num_warps"]
