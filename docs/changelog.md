@@ -7,6 +7,11 @@ Remember to align the itemized text with the first line of an item within a list
 ## Unreleased
 
 * Bug fixes
+  * Gluon kernels are compiled through Triton's stages for Gluon, as
+    `triton.compile` compiles them, instead of the stages for Triton IR,
+    whose passes rewrote the layouts and schedule written in the kernel.
+  * The TTGIR that `triton_call` writes to `JAX_TRITON_DUMP_DIR` is now taken
+    before the module is lowered in place to the LLVM dialect.
   * `triton_call` now raises `NotImplementedError` when an `out_type` output
     parameter precedes an input array or `Ref` parameter, instead of silently
     misbinding buffers.

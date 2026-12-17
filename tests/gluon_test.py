@@ -23,6 +23,7 @@ from jax._src import test_util as jtu
 from jax._src.lib import version as jaxlib_version
 import jax.numpy as jnp
 import jax_triton as jt
+import jax_triton.triton_lib as jttl
 import numpy as np
 import triton
 from triton.experimental import gluon
@@ -136,6 +137,31 @@ host_desc_tma_copy_blackwell = _make_host_desc_tma_copy_kernel(gl_blackwell)
 
 
 class GluonTest(parameterized.TestCase):
+
+  def test_compiles_through_gluon_stages(self):
+    # Only Triton's stages for Gluon resolve auto layouts.
+    @gluon.jit
+    def copy_kernel(in_ptr, out_ptr, layout: gl.constexpr):
+      offsets = gl.arange(0, 128, layout=gl.AutoLayout())
+      in_ptrs = gl.set_auto_layout(in_ptr + offsets, layout)
+      out_ptrs = gl.set_auto_layout(out_ptr + offsets, layout)
+      gl.store(out_ptrs, gl.load(in_ptrs))
+
+    # The warp size of the target that jax-triton compiles for.
+    make_target = (
+        jttl.make_hip_target if jtu.is_device_rocm() else jttl.make_cuda_target
+    )
+    warp_size = make_target(None, 1).warp_size
+    x = jnp.arange(128, dtype=jnp.int32)
+    output = jt.triton_call(
+        x,
+        kernel=copy_kernel,
+        out_type=jax.typeof(x),
+        grid=1,
+        num_warps=4,
+        layout=gl.BlockedLayout([1], [warp_size], [4], [0]),
+    )
+    np.testing.assert_array_equal(output, x)
 
   @parameterized.product(dtype=_JAX_DTYPES)
   def test_copy_scalar(self, dtype):
